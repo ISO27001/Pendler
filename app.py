@@ -2,7 +2,7 @@ import datetime as dt
 from zoneinfo import ZoneInfo
 import requests, streamlit as st, plotly.express as px
 import pandas as pd
-st.set_page_config(page_title='Pendler Monitor 1.2',layout='centered')
+st.set_page_config(page_title='Pendler Monitor 1.3',layout='centered')
 TZ=ZoneInfo('Europe/Vienna')
 def local_now(): return dt.datetime.now(TZ).replace(tzinfo=None)
 URL='https://vao.demo.hafas.de/gate'
@@ -24,10 +24,10 @@ def stamp(day,s,key):
 @st.cache_data(ttl=300, show_spinner=False)
 def load(day, origin="Wien Schwedenplatz", target="Riedenthal Hausgartenweg", hour=15, endhour=19):
     a=stop(origin,[w for w in origin.lower().split() if w != "bahnhof"]); b=stop(target,[w for w in target.lower().split() if w != "bahnhof"])
-    start=dt.datetime.combine(day,dt.time(hour)); end=dt.datetime.combine(day,dt.time(endhour)); cursor=start; found={}; warnings=[]
+    start=dt.datetime.combine(day,dt.time(hour)); start=max(start,local_now().replace(second=0,microsecond=0)) if day==local_now().date() else start; end=dt.datetime.combine(day,dt.time(endhour)); cursor=start; found={}; warnings=[]
     for _ in range(32):
         if cursor>end: break
-        try: r=api('TripSearch',{'depLocL':[a],'arrLocL':[b],'outDate':day.strftime('%Y%m%d'),'outTime':cursor.strftime('%H%M%S'),'outFrwd':True,'numF':6,'maxChg':5,'getPasslist':True})
+        try: r=api('TripSearch',{'depLocL':[a],'arrLocL':[b],'outDate':day.strftime('%Y%m%d'),'outTime':cursor.strftime('%H%M%S'),'outFrwd':True,'numF':6,'maxChg':5,'jnyFltrL':[],'getPasslist':True})
         except Exception as e:
             if not found: raise
             warnings.append(str(e)); break
@@ -55,19 +55,19 @@ def load(day, origin="Wien Schwedenplatz", target="Riedenthal Hausgartenweg", ho
         cursor=latest+dt.timedelta(minutes=1)
     else: warnings.append('Abfragelimit erreicht; Liste möglicherweise unvollständig.')
     return list(found.values()),warnings,local_now()
+from gtfs import read_feed
+@st.cache_data(ttl=3600,show_spinner=False)
+def parse_gtfs(raw,day): return read_feed(raw,day)
 from compare import choose, station
 import plotly.graph_objects as go
 st.title('Pendler Monitor · Riedenthal')
-st.caption('V1.2 · Anschlussvergleich Bus 515 · Schwedenplatz → Hausgartenweg')
-now=local_now(); default=now.date()
-while default.weekday()>4: default+=dt.timedelta(days=1)
-day=st.date_input('Fahrtag',default)
-buffer=st.slider('Mindestanschluss in Minuten',0,15,5)
-remaining=st.checkbox('Nur verbleibende Abfahrten',True)
-auto=st.toggle('Alle 5 Minuten aktualisieren',True)
+st.caption('V1.3 · Anschlussvergleich Bus 515 · Schwedenplatz → Hausgartenweg')
 if st.button('Jetzt aktualisieren'): load.clear(); stop.clear()
-@st.fragment(run_every=300 if auto else None)
+@st.fragment(run_every=300)
 def dashboard():
+    now=local_now(); day=now.date(); buffer=5; remaining=True
+    st.caption(now.strftime("%d.%m.%Y · %H:%M")+" · Automatische Aktualisierung")
+    if now.hour>=19: st.info("Abfahrtszeitraum 15–19 Uhr beendet."); return
     if day.weekday()>4: st.info('Nur Montag bis Freitag.'); return
     errors=[]; sources={}; trains={}
     with st.spinner('Zugfahrten und beide Busanschlüsse werden getrennt abgefragt …'):
@@ -99,9 +99,27 @@ def dashboard():
         for t in sources[name,'Bus']:
             ls=t['legs']
             if len(ls)==1 and station(ls[0]['origin'])==name and 'hausgartenweg' in ls[0]['dest'].lower() and __import__('re').search(r'(?<!\d)515(?!\d)',ls[0]['line']): buses[name].append(ls[0])
-    if errors: st.warning('Daten unvollständig. Empfehlungen können eingeschränkt sein.'); st.write('\n\n'.join(errors))
+    if not trains or errors:
+        with st.expander('GTFS-Ersatzdaten (Sollfahrplan)', expanded=not bool(trains)):
+            st.write('Aktuelle VOR- und Eisenbahn-GTFS-Dateien hochladen. Keine Echtzeitdaten.')
+            st.link_button('Offizielle GTFS-Daten','https://data.mobilitaetsverbuende.at/')
+            uploads=st.file_uploader('VOR + Eisenbahn ZIP',type='zip',accept_multiple_files=True)
+            if len(uploads)>=2:
+                try:
+                    from gtfs import build
+                    feeds=[]
+                    for i,f in enumerate(uploads):
+                        feeds.extend((str(i)+':'+tid,line,typ,ev) for tid,line,typ,ev in parse_gtfs(f.getvalue(),day))
+                    trains,buses=build(feeds,now)
+                    st.info('GTFS-Sollfahrplan aktiv. Keine Live-Verspätungen.')
+                except Exception as exc: st.error(str(exc))
+    if errors:
+        st.warning('Daten unvollständig. Empfehlungen können eingeschränkt sein.')
+        with st.expander('Technische Diagnose'): st.write('\n\n'.join(errors))
     st.caption('Anzeigezeit: '+local_now().strftime('%d.%m.%Y %H:%M')+' · Daten maximal 5 Minuten zwischengespeichert')
-    delay=st.slider('Zusätzliche Zugverspätung simulieren',0,20,0,key='delay')
+    with st.expander('Optionen / Simulation'):
+        buffer=st.slider('Mindestanschluss',3,15,5)
+        delay=st.slider('Zusätzliche Zugverspätung simulieren',0,20,0,key='delay')
     items=[]
     for t in trains.values():
         if remaining and day==local_now().date() and t['dep']<local_now(): continue
@@ -110,7 +128,7 @@ def dashboard():
         if valid: items.append((t,options,min(valid,key=lambda o:o['bus']['end'])))
         else: items.append((t,options,None))
     items.sort(key=lambda x:x[0]['dep'])
-    if not items: st.info('Keine geeigneten Zugfahrten gefunden.'); return
+    if not items: st.info('Keine geeigneten Zugfahrten gefunden.'); st.link_button('VOR AnachB öffnen','https://anachb.vor.at/'); return
     labels=[f"{t['dep']:%H:%M} · {t['line']} · {i+1}" for i,(t,_,_) in enumerate(items)]
     st.subheader('Nachmittagsübersicht')
     rows=[]
